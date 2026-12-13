@@ -12,11 +12,12 @@ public record ApiRequestResponse(
         String headers,
         String body,
         Instant createdAt,
-        Instant updatedAt) {
+        Instant updatedAt,
+        java.util.List<ApiAssertionResponse> assertions) {
 
     public static ApiRequestResponse from(ApiRequest request) {
         return new ApiRequestResponse(request.getId(), request.getName(), request.getMethod(),
                 request.getUrl(), request.getHeaders(), request.getBody(), request.getCreatedAt(),
-                request.getUpdatedAt());
+                request.getUpdatedAt(), request.getAssertions().stream().map(ApiAssertionResponse::from).toList());
     }
 }

@@ -3,6 +3,7 @@ package com.apiforge.backend.service;
 import com.apiforge.backend.dto.ApiExecutionResponse;
 import com.apiforge.backend.dto.ApiRequestPayload;
 import com.apiforge.backend.entity.ApiRequest;
+import com.apiforge.backend.entity.ApiAssertion;
 import com.apiforge.backend.repository.ApiRequestRepository;
 import org.apache.hc.client5.http.classic.methods.HttpUriRequestBase;
 import org.apache.hc.client5.http.impl.classic.CloseableHttpClient;
@@ -44,34 +45,43 @@ public class ApiRequestExecutionService {
     private final CloseableHttpClient httpClient;
     private final ObjectMapper objectMapper;
     private final DestinationPolicy destinationPolicy;
+    private final AssertionEvaluator assertionEvaluator;
     private final int maxRequestBodyBytes;
     private final int maxResponseBodyBytes;
 
     public ApiRequestExecutionService(ApiRequestRepository repository, CloseableHttpClient httpClient,
                                       ObjectMapper objectMapper, DestinationPolicy destinationPolicy,
+                                      AssertionEvaluator assertionEvaluator,
                                       @Value("${apiforge.execution.max-request-body-bytes:1048576}") int maxRequestBodyBytes,
                                       @Value("${apiforge.execution.max-response-body-bytes:1048576}") int maxResponseBodyBytes) {
         this.repository = repository;
         this.httpClient = httpClient;
         this.objectMapper = objectMapper;
         this.destinationPolicy = destinationPolicy;
+        this.assertionEvaluator = assertionEvaluator;
         this.maxRequestBodyBytes = requireBodyLimit(maxRequestBodyBytes, "request");
         this.maxResponseBodyBytes = requireBodyLimit(maxResponseBodyBytes, "response");
     }
 
-    public ApiExecutionResponse executeSavedRequest(Long id) {
-        ApiRequest savedRequest = repository.findById(id).orElseThrow(() ->
+    public ApiExecutionResponse executeSavedRequest(Long id, Long ownerId) {
+        ApiRequest savedRequest = repository.findByIdAndOwner_Id(id, ownerId).orElseThrow(() ->
                 new ResponseStatusException(HttpStatus.NOT_FOUND, "API request " + id + " was not found"));
         return execute(savedRequest);
     }
 
     public ApiExecutionResponse executeTransientRequest(ApiRequestPayload payload) {
+        assertionEvaluator.validatePayloads(payload.assertions());
         ApiRequest request = new ApiRequest();
         request.setName(payload.name());
         request.setMethod(payload.method());
         request.setUrl(payload.url());
         request.setHeaders(payload.headers());
         request.setBody(payload.body());
+        if (payload.assertions() != null) {
+            request.replaceAssertions(payload.assertions().stream()
+                    .map(assertion -> new ApiAssertion(assertion.type(), assertion.path(), assertion.expectedValue()))
+                    .toList());
+        }
         return execute(request);
     }
 
@@ -110,8 +120,14 @@ public class ApiRequestExecutionService {
             HttpEntity entity = response.getEntity();
             ReadResult readResult = readBody(entity, maxResponseBodyBytes);
             long elapsedMs = (System.nanoTime() - start) / 1_000_000;
-            return new ApiExecutionResponse(response.getCode(), responseHeaders(response.getHeaders()),
-                    new String(readResult.bytes(), StandardCharsets.UTF_8), elapsedMs, readResult.truncated());
+            ApiExecutionResponse responseResult = new ApiExecutionResponse(response.getCode(),
+                    responseHeaders(response.getHeaders()), new String(readResult.bytes(), StandardCharsets.UTF_8),
+                    elapsedMs, readResult.truncated(), List.of(), true);
+            List<com.apiforge.backend.dto.AssertionResult> results = assertionEvaluator.evaluate(
+                    apiRequest.getAssertions(), responseResult);
+            boolean assertionsPassed = results.stream().allMatch(com.apiforge.backend.dto.AssertionResult::passed);
+            return new ApiExecutionResponse(responseResult.statusCode(), responseResult.headers(), responseResult.body(),
+                    responseResult.responseTimeMs(), responseResult.bodyTruncated(), results, assertionsPassed);
         } catch (SocketTimeoutException exception) {
             throw new ResponseStatusException(HttpStatus.GATEWAY_TIMEOUT,
                     "The external API request timed out");
